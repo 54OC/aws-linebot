@@ -4,6 +4,7 @@ import os
 import random
 import re
 import csv
+import json
 from urllib.parse import parse_qs
 
 app = Flask(__name__)
@@ -28,9 +29,49 @@ COLORS = {
 # 全域題庫
 QUESTIONS = {'SAA': [], 'SAP': []}
 
-# 使用者作答進度（in-memory，服務重啟會遺失）
+# 使用者作答進度
 # USER_STATE[userId][(cat, lang)] = {'mode': 'seq'|'rand', 'ptr': int, 'deck': [idx,...]}
+# 若環境變數 UPSTASH_REDIS_REST_URL 與 UPSTASH_REDIS_REST_TOKEN 有設定，
+# 進度會同步存到 Upstash Redis 永久保存；未設定時只存記憶體（服務重啟會遺失）。
 USER_STATE = {}
+_REDIS_URL = os.environ.get('UPSTASH_REDIS_REST_URL', '')
+_REDIS_TOKEN = os.environ.get('UPSTASH_REDIS_REST_TOKEN', '')
+
+def _redis_cmd(*cmd):
+    if not (_REDIS_URL and _REDIS_TOKEN):
+        return None
+    try:
+        r = requests.post(_REDIS_URL,
+                          headers={'Authorization': f'Bearer {_REDIS_TOKEN}'},
+                          json=list(cmd), timeout=5)
+        return r.json().get('result')
+    except Exception:
+        return None
+
+def get_user_state(user_id):
+    """取得使用者進度（記憶體沒有時先從 Redis 載入）"""
+    if user_id not in USER_STATE:
+        state = {}
+        raw = _redis_cmd('GET', f'awslinebot:state:{user_id}')
+        if raw:
+            try:
+                for k, v in json.loads(raw).items():
+                    cat, lang = k.split('|', 1)
+                    state[(cat, lang)] = v
+            except Exception:
+                state = {}
+        USER_STATE[user_id] = state
+    return USER_STATE[user_id]
+
+def save_user_state(user_id):
+    """把使用者進度同步寫回 Redis（未設定 Redis 時略過）"""
+    if user_id in USER_STATE:
+        data = {f'{cat}|{lang}': v for (cat, lang), v in USER_STATE[user_id].items()}
+        _redis_cmd('SET', f'awslinebot:state:{user_id}', json.dumps(data, ensure_ascii=False))
+
+def clear_user_state(user_id):
+    USER_STATE.pop(user_id, None)
+    _redis_cmd('DEL', f'awslinebot:state:{user_id}')
 
 OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F']
 
@@ -737,7 +778,7 @@ def callback():
             if event['type'] == 'message':
                 msg_text = (event.get('message', {}).get('text', '') or '').strip().lower()
             if msg_text in ('reset', '重設', '重設進度', '重置', '重置進度'):
-                USER_STATE.pop(user_id, None)
+                clear_user_state(user_id)
                 send_line(tk, [{
                     "type": "text",
                     "text": "🔄 你的作答進度已全部重設"
@@ -761,7 +802,8 @@ def callback():
             elif data.get('menu', [None])[0] == 'reset':
                 lang = data['lang'][0]
                 cat = data['type'][0]
-                USER_STATE.get(user_id, {}).pop((cat, lang), None)
+                get_user_state(user_id).pop((cat, lang), None)
+                save_user_state(user_id)
                 send_line(tk, [{
                     "type": "text",
                     "text": "🔄 進度已重設" if lang == 'cn' else "🔄 Progress reset"
@@ -787,7 +829,7 @@ def callback():
                     }])
                 else:
                     key = (cat, lang)
-                    ustate = USER_STATE.setdefault(user_id, {})
+                    ustate = get_user_state(user_id)
                     mode = data.get('mode', [None])[0]
                     sess = ustate.get(key)
 
@@ -813,6 +855,7 @@ def callback():
                         progress = (f"隨機｜本組剩餘 {len(sess['deck'])} 題" if lang == 'cn'
                                     else f"Random｜{len(sess['deck'])} left in deck")
 
+                    save_user_state(user_id)
                     send_line(tk, [question_flex(cat, lang, idx, progress=progress)])
             
             # 多選題：切換選取狀態後重送題目畫面
